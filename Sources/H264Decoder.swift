@@ -49,9 +49,12 @@ public actor H264Decoder {
 	public nonisolated let frames: AsyncStream<DecodedFrame>
 
 	/// 餵入一段 Annex-B 位元流（可跨多個 NAL access unit），逐包解碼後吐進 ``frames``。
+	///
+	/// 起始碼可為 3 位元組（`00 00 01`）或 4 位元組（`00 00 00 01`），同一段資料內可混用；
+	/// `data` 可以是從較大緩衝切出的切片，不需先複製成獨立的 `Data`。
 	public func enqueue(_ data: Data) {
-		var data = data
-		while var packet = findPacket(from: &data) {
+		var position: Data.Index = data.startIndex
+		while var packet: VideoPacket = findPacket(in: data, from: &position) {
 			receivedRawVideoFrame(in: &packet)
 		}
 	}
@@ -75,7 +78,8 @@ public actor H264Decoder {
 
 	// MARK: Private
 
-	private let startCode: Data = .init([0x00, 0x00, 0x00, 0x01])
+	/// 兩種起始碼共有的 3 位元組樣式；4 位元組形是它前面再多一個 `00`。
+	private let startCode: Data = .init([0x00, 0x00, 0x01])
 	private let decodeMode: DecodeMode
 	private let continuation: AsyncStream<DecodedFrame>.Continuation
 	private var formatDescription: CMVideoFormatDescription?
@@ -83,17 +87,39 @@ public actor H264Decoder {
 	private var sps: VideoPacket?
 	private var pps: VideoPacket?
 
-	private func findPacket(from data: inout Data) -> VideoPacket? {
-		var packet: VideoPacket?
-		guard data.count > startCode.count else { return nil }
-		if let rear = data.range(of: startCode, in: startCode.count ..< data.count)?.lowerBound {
-			packet = Array(data.subdata(in: 0 ..< rear))
-			data.removeSubrange(0 ..< rear)
-		} else {
-			packet = Array(data)
-			data.removeAll()
-		}
+	/// 取出 `position` 起的一包，並把 `position` 移到下一包開頭；沒有內容可取時回傳 `nil`。
+	///
+	/// 回傳的封包前 4 個位元組一律保留給長度欄：4 位元組起始碼的包原樣複製、起始碼即是那 4 個位元組；
+	/// 3 位元組起始碼的包少一個位元組，複製時在最前面補一個 `00`。
+	/// - Parameters:
+	///   - data: 整段位元流。可能是切片，索引不一定從 0 開始。
+	///   - position: 這一包的起始索引。
+	private func findPacket(in data: Data, from position: inout Data.Index) -> VideoPacket? {
+		let start: Data.Index = position
+		let hasShortStartCode: Bool = data[start...].starts(with: startCode)
+		let contentStart: Data.Index = start + (hasShortStartCode ? 3 : 4)
+		guard contentStart < data.endIndex else { return nil }
+		let end: Data.Index = nextStartCodeIndex(in: data, from: contentStart) ?? data.endIndex
+		position = end
+		guard hasShortStartCode else { return VideoPacket(data[start ..< end]) }
+		var packet: VideoPacket = .init()
+		packet.reserveCapacity(end - start + 1)
+		packet.append(0x00)
+		packet.append(contentsOf: data[start ..< end])
 		return packet
+	}
+
+	/// 找出 `position` 之後第一個起始碼的開頭索引。
+	///
+	/// NAL 內容不會以 `00` 結尾，所以 `00 00 01` 前面緊鄰的 `00` 屬於 4 位元組起始碼、不屬於前一包。
+	/// - Parameters:
+	///   - data: 整段位元流。
+	///   - position: 搜尋起點；必須在 `data.startIndex` 之後，因為命中時會往前看一個位元組。
+	private func nextStartCodeIndex(in data: Data, from position: Data.Index) -> Data.Index? {
+		guard let index: Data.Index = data.range(of: startCode, in: position ..< data.endIndex)?.lowerBound else {
+			return nil
+		}
+		return data[index - 1] == 0x00 ? index - 1 : index
 	}
 
 	/// note: 對於 VideoToolBox 來說前四個位元並不是 StartCode 而應該為資料長度，所以需要手動填入。
