@@ -36,6 +36,81 @@ private func cmSampleBuffer(from frame: DecodedFrame) -> CMSampleBuffer? {
 	return buffer
 }
 
+/// 以指定長度的起始碼（3 或 4 位元組）組出 Annex-B 位元流，兩個陣列逐項對應。
+private func annexBStream(of NALs: [[UInt8]], startCodeLengths: [Int]) -> Data {
+	var stream: Data = .init()
+	for (NAL, length): ([UInt8], Int) in zip(NALs, startCodeLengths) {
+		stream.append(contentsOf: [UInt8](repeating: 0x00, count: length - 1))
+		stream.append(0x01)
+		stream.append(contentsOf: NAL)
+	}
+	return stream
+}
+
+/// 在位元流前後各墊幾個位元組再切出來，得到 `startIndex` 不為 0 的 `Data`。
+private func slice(of stream: Data, offset: Int) -> Data {
+	var buffer: Data = .init(repeating: 0xFF, count: offset)
+	buffer.append(stream)
+	buffer.append(contentsOf: [0xFF, 0xFF])
+	return buffer[offset ..< offset + stream.count]
+}
+
+/// 餵入一段資料後釋放解碼器，回傳串流裡留下的樣本。
+/// 解碼器釋放會結束串流，所以沒有任何輸出時也不會卡住。
+/// 串流只保留最新一格，所以最多回傳一個樣本；較早送出的樣本不在結果內。
+private func deliveredBuffers(for data: Data) async -> [CMSampleBuffer] {
+	let stream: AsyncStream<DecodedFrame>
+	do {
+		let decoder: H264Decoder = .init(to: .CMSampleBuffer)
+		stream = decoder.frames
+		await decoder.enqueue(data)
+	}
+	var buffers: [CMSampleBuffer] = []
+	for await frame: DecodedFrame in stream {
+		if let buffer: CMSampleBuffer = cmSampleBuffer(from: frame) { buffers.append(buffer) }
+	}
+	return buffers
+}
+
+/// 讀回樣本緩衝的全部位元組。
+private func bytes(of buffer: CMSampleBuffer) throws -> [UInt8] {
+	let dataBuffer: CMBlockBuffer = try #require(CMSampleBufferGetDataBuffer(buffer))
+	var readBack: [UInt8] = .init(repeating: 0, count: CMBlockBufferGetDataLength(dataBuffer))
+	// note: CMBlockBufferCopyDataBytes 是 C 函式、非型別，顯式標註型別以防 SwiftFormat propertyTypes 誤判重寫成不存在型別。
+	let status: OSStatus = CMBlockBufferCopyDataBytes(
+		dataBuffer,
+		atOffset: 0,
+		dataLength: readBack.count,
+		destination: &readBack
+	)
+	try #require(status == kCMBlockBufferNoErr)
+	return readBack
+}
+
+/// 讀回 format description 內的參數集；索引 0 為 SPS、1 為 PPS。
+private func parameterSet(at index: Int, of buffer: CMSampleBuffer) throws -> [UInt8] {
+	let description: CMFormatDescription = try #require(CMSampleBufferGetFormatDescription(buffer))
+	var pointer: UnsafePointer<UInt8>?
+	var size: Int = 0
+	// note: CMVideoFormatDescriptionGetH264ParameterSetAtIndex 是 C 函式、非型別，顯式標註型別以防 SwiftFormat propertyTypes 誤判重寫成不存在型別。
+	let status: OSStatus = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+		description,
+		parameterSetIndex: index,
+		parameterSetPointerOut: &pointer,
+		parameterSetSizeOut: &size,
+		parameterSetCountOut: nil,
+		nalUnitHeaderLengthOut: nil
+	)
+	try #require(status == noErr)
+	return [UInt8](UnsafeBufferPointer(start: pointer, count: size))
+}
+
+/// NAL 前面加上 4 位元組大端序長度，即輸出樣本應有的內容。
+private func lengthPrefixed(_ NAL: [UInt8]) -> [UInt8] {
+	let count: Int = NAL.count
+	return [UInt8(count >> 24 & 0xFF), UInt8(count >> 16 & 0xFF), UInt8(count >> 8 & 0xFF), UInt8(count & 0xFF)] + NAL
+}
+
 private final class H264DecoderTests {
 
 	/// 解碼器輸出的 `CMSampleBuffer` 底層資料必須是自持的複本：
@@ -184,6 +259,52 @@ private final class H264DecoderTests {
 			count += 1
 		}
 		#expect(count >= 0)
+	}
+
+	/// 起始碼為 3 位元組、4 位元組或混用時，每個 NAL 都要切在正確的位置：
+	/// 參數集與影格內容各自等於餵入的 NAL，不多帶下一個起始碼的位元組。
+	@Test(arguments: [[4, 4, 4], [3, 3, 3], [4, 3, 3], [3, 4, 3], [3, 3, 4], [4, 3, 4]])
+	func `start codes of either length split into exact nal units`(startCodeLengths: [Int]) async throws {
+		let SPS: [UInt8] = [0x67, 0x42, 0x00, 0x0A, 0xF8, 0x41, 0xA2]
+		let PPS: [UInt8] = [0x68, 0xCE, 0x38, 0x80]
+		let IDR: [UInt8] = [0x65] + [UInt8](repeating: 0x33, count: 300)
+		let stream: Data = annexBStream(of: [SPS, PPS, IDR], startCodeLengths: startCodeLengths)
+		let buffers: [CMSampleBuffer] = await deliveredBuffers(for: stream)
+		try #require(buffers.count == 1)
+		#expect(try bytes(of: buffers[0]) == lengthPrefixed(IDR))
+		#expect(try parameterSet(at: 0, of: buffers[0]) == SPS)
+		#expect(try parameterSet(at: 1, of: buffers[0]) == PPS)
+	}
+
+	/// 只含一個 NAL 的切片，輸出要與餵入獨立的 `Data` 相同。
+	@Test(arguments: [3, 4], [1, 100])
+	func `single nal in data slice is delivered intact`(startCodeLength: Int, offset: Int) async throws {
+		let NAL: [UInt8] = sliceNAL(filledWith: 0x44, payloadCount: 32)
+		let stream: Data = annexBStream(of: [NAL], startCodeLengths: [startCodeLength])
+		let buffers: [CMSampleBuffer] = await deliveredBuffers(for: slice(of: stream, offset: offset))
+		try #require(buffers.count == 1)
+		#expect(try bytes(of: buffers[0]) == lengthPrefixed(NAL))
+	}
+
+	/// 含多個 NAL 的切片要逐包切開，參數集與影格內容各自等於餵入的 NAL。
+	@Test(arguments: [[4, 4, 4], [3, 3, 3], [4, 3, 4]], [1, 100])
+	func `multiple nals in data slice are split intact`(startCodeLengths: [Int], offset: Int) async throws {
+		let SPS: [UInt8] = [0x67, 0x42, 0x00, 0x0A, 0xF8, 0x41, 0xA2]
+		let PPS: [UInt8] = [0x68, 0xCE, 0x38, 0x80]
+		let IDR: [UInt8] = [0x65] + [UInt8](repeating: 0x55, count: 32)
+		let stream: Data = annexBStream(of: [SPS, PPS, IDR], startCodeLengths: startCodeLengths)
+		let buffers: [CMSampleBuffer] = await deliveredBuffers(for: slice(of: stream, offset: offset))
+		try #require(buffers.count == 1)
+		#expect(try bytes(of: buffers[0]) == lengthPrefixed(IDR))
+		#expect(try parameterSet(at: 0, of: buffers[0]) == SPS)
+		#expect(try parameterSet(at: 1, of: buffers[0]) == PPS)
+	}
+
+	/// 只有 3 位元組起始碼、後面沒有內容的資料不構成封包，需安全忽略。
+	@Test
+	func `short start code without content is a no-op`() async {
+		let buffers: [CMSampleBuffer] = await deliveredBuffers(for: Data([0x00, 0x00, 0x01]))
+		#expect(buffers.isEmpty)
 	}
 }
 
